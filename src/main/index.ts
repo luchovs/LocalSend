@@ -31,6 +31,8 @@ function writeConfig(data: Record<string, any>): void {
 let mainWindow: BrowserWindow | null = null
 let currentFileMeta = { name: 'archivo.bin', size: 0 }
 let pendingFile: { buffer: Buffer; name: string; targetIp: string } | null = null
+// Se pone en true cuando el usuario acepta un archivo entrante del celular
+let incomingFileAccepted = false
 
 // Alias persistido: se carga del disco al arrancar
 let deviceAlias: string = readConfig().deviceAlias || 'Mi PC'
@@ -107,6 +109,39 @@ function initUDPServer(): void {
   })
 
   udpServer.bind(UDP_PORT)
+}
+
+// ── Confirmación de archivo entrante ──────────────────────────────────────────
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`
+  const units = ['KB', 'MB', 'GB']
+  let value = bytes / 1024
+  let i = 0
+  while (value >= 1024 && i < units.length - 1) {
+    value /= 1024
+    i++
+  }
+  return `${value.toFixed(1)} ${units[i]}`
+}
+
+async function askToAcceptFile(fileName: string, fileSize: number, senderAlias: string): Promise<boolean> {
+  if (!mainWindow) return false
+  if (mainWindow.isMinimized()) mainWindow.restore()
+  mainWindow.show()
+  mainWindow.focus()
+
+  const { response } = await dialog.showMessageBox(mainWindow, {
+    type: 'question',
+    title: 'Archivo entrante',
+    message: `${senderAlias} quiere enviarte un archivo`,
+    detail: `${fileName}\nTamaño: ${formatBytes(fileSize)}`,
+    buttons: ['Aceptar', 'Rechazar'],
+    defaultId: 0,
+    cancelId: 1,
+    noLink: true
+  })
+  return response === 0
 }
 
 // ── Helpers de colisión ───────────────────────────────────────────────────────
@@ -331,21 +366,47 @@ function initHTTPServer(): void {
       if (contentType.includes('application/json')) {
         let body = ''
         req.on('data', (chunk) => { body += chunk })
-        req.on('end', () => {
+        req.on('end', async () => {
+          let data: any
           try {
-            const data = JSON.parse(body)
-            if (data.files && Object.keys(data.files).length > 0) {
-              const key = Object.keys(data.files)[0]
-              currentFileMeta = { name: data.files[key].name || 'archivo.bin', size: data.files[key].size || 0 }
-            } else {
-              currentFileMeta = { name: data.name || 'archivo.bin', size: data.size || 0 }
-            }
-            console.log(`[HTTP] Meta: ${currentFileMeta.name} (${currentFileMeta.size} bytes)`)
-            res.writeHead(200, { 'Content-Type': 'application/json' })
-            res.end(JSON.stringify({ status: 'ACCEPTED' }))
-          } catch { res.writeHead(400); res.end(JSON.stringify({ error: 'JSON inválido' })) }
+            data = JSON.parse(body)
+          } catch {
+            res.writeHead(400)
+            res.end(JSON.stringify({ error: 'JSON inválido' }))
+            return
+          }
+
+          const fileInfo =
+            data.files && Object.keys(data.files).length > 0 ? data.files[Object.keys(data.files)[0]] : data
+          const meta = { name: fileInfo.name || 'archivo.bin', size: fileInfo.size || 0 }
+          const senderAlias = data.senderAlias || 'Un dispositivo'
+
+          // Preguntamos al usuario antes de responder: el celular queda esperando la respuesta
+          const accepted = await askToAcceptFile(meta.name, meta.size, senderAlias)
+
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          if (!accepted) {
+            incomingFileAccepted = false
+            console.log(`[HTTP] Archivo rechazado por el usuario: ${meta.name}`)
+            res.end(JSON.stringify({ status: 'REJECTED' }))
+            return
+          }
+
+          currentFileMeta = meta
+          incomingFileAccepted = true
+          console.log(`[HTTP] Meta aceptada: ${meta.name} (${meta.size} bytes)`)
+          res.end(JSON.stringify({ status: 'ACCEPTED' }))
         })
       } else {
+        // Solo se recibe el archivo si el usuario lo aceptó en el paso anterior
+        if (!incomingFileAccepted) {
+          req.resume()
+          res.writeHead(403, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ error: 'Archivo no aceptado' }))
+          return
+        }
+        incomingFileAccepted = false
+
         const downloadFolder = app.getPath('downloads')
         const initialPath = join(downloadFolder, currentFileMeta.name || 'archivo_recibido.bin')
 
