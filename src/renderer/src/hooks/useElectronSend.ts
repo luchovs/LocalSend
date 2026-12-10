@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 
 export interface MobileDevice {
   alias: string
@@ -36,6 +36,9 @@ export function useElectronSend() {
   const [editingAlias, setEditingAlias] = useState(false)
   const [aliasInput, setAliasInput] = useState(DEFAULT_ALIAS)
   const [networkError, setNetworkError] = useState<NetworkError | null>(null)
+  const [successMessage, setSuccessMessage] = useState<string | null>(null)
+  const lastFileNameRef = useRef('')
+  const successTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   useEffect(() => {
     if (!electronAPI) return
@@ -53,13 +56,24 @@ export function useElectronSend() {
     })
 
     electronAPI.onTransferProgress((data: ProgressData) => {
+      lastFileNameRef.current = data.fileName
       setProgress(data)
       setNetworkError(null)
+      setSuccessMessage(null)
     })
 
-    electronAPI.onTransferComplete(() => {
+    // filePath viene con la ruta cuando la PC recibió un archivo, y vacío cuando la PC lo envió
+    electronAPI.onTransferComplete((filePath: string) => {
       setProgress(null)
       setNetworkError(null)
+
+      const fileName = filePath ? filePath.split(/[\\/]/).pop() : lastFileNameRef.current
+      const label = fileName ? `"${fileName}"` : 'El archivo'
+      setSuccessMessage(
+        filePath ? `${label} se recibió y se guardó en Descargas.` : `${label} se envió correctamente.`
+      )
+      if (successTimerRef.current) clearTimeout(successTimerRef.current)
+      successTimerRef.current = setTimeout(() => setSuccessMessage(null), 6000)
     })
 
     // Cortes de conexión durante una transferencia: aviso con cuenta regresiva,
@@ -153,6 +167,8 @@ export function useElectronSend() {
     setAliasInput,
     networkError,
     setNetworkError,
+    successMessage,
+    setSuccessMessage,
     saveAlias,
     handleDragOver,
     handleDragLeave,

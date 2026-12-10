@@ -3,6 +3,7 @@ import { useElectronSend } from '../../hooks/useElectronSend'
 import { ContenedorDeTransferencia } from '../contenedores/ContenedorDeTransferencia'
 import { TarjetaDeDispositivo } from '../contenidos/TarjetaDeDispositivo'
 import { AlertaDeErrorDeRed } from '../contenidos/AlertaDeErrorDeRed'
+import { AlertaDeTransferenciaExitosa } from '../contenidos/AlertaDeTransferenciaExitosa'
 import { ZonaDeDropParaArchivos } from '../contenidos/ZonaDeDropParaArchivos'
 import { BarraDeProgresoActiva } from '../contenidos/BarraDeProgresoActiva'
 
@@ -20,6 +21,8 @@ export function ControladorDeEnvio() {
     setAliasInput,
     networkError,
     setNetworkError,
+    successMessage,
+    setSuccessMessage,
     saveAlias,
     handleDragOver,
     handleDragLeave,
@@ -80,6 +83,8 @@ export function ControladorDeEnvio() {
             esRecuperable={networkError.recoverable}
             onCerrar={() => setNetworkError(null)}
           />
+        ) : successMessage ? (
+          <AlertaDeTransferenciaExitosa mensaje={successMessage} onCerrar={() => setSuccessMessage(null)} />
         ) : undefined
       }
       zonaDrop={
