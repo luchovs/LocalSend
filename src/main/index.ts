@@ -31,8 +31,8 @@ function writeConfig(data: Record<string, any>): void {
 let mainWindow: BrowserWindow | null = null
 let currentFileMeta = { name: 'archivo.bin', size: 0 }
 let pendingFile: { buffer: Buffer; name: string; targetIp: string } | null = null
-// Se pone en true cuando el usuario acepta un archivo entrante del celular
-let incomingFileAccepted = false
+// Ruta final del archivo entrante que el usuario ya aceptó (null = no hay ninguno aceptado)
+let incomingTargetPath: string | null = null
 
 // Alias persistido: se carga del disco al arrancar
 let deviceAlias: string = readConfig().deviceAlias || 'Mi PC'
@@ -142,6 +142,48 @@ async function askToAcceptFile(fileName: string, fileSize: number, senderAlias: 
     noLink: true
   })
   return response === 0
+}
+
+// ── Detector de cortes de conexión ────────────────────────────────────────────
+// Si durante una transferencia no se mueve ningún dato por STALL_WARNING_MS, se avisa en la
+// interfaz con una cuenta regresiva. Si los datos vuelven, el aviso desaparece y la transferencia
+// sigue sola. Si pasan STALL_CANCEL_AFTER_MS más sin datos, se cancela.
+
+const STALL_WARNING_MS = 4_000
+const STALL_CANCEL_AFTER_MS = 60_000
+const STALL_TIMEOUT_MS = STALL_WARNING_MS + STALL_CANCEL_AFTER_MS
+
+function startStallWatchdog(fileName: string, onTimeout: () => void): { ping: () => void; stop: () => void } {
+  let lastActivity = Date.now()
+  let warned = false
+
+  const timer = setInterval(() => {
+    const idle = Date.now() - lastActivity
+    if (idle >= STALL_TIMEOUT_MS) {
+      clearInterval(timer)
+      mainWindow?.webContents.send('connection-status', { state: 'cancelled', fileName })
+      onTimeout()
+    } else if (idle >= STALL_WARNING_MS) {
+      warned = true
+      mainWindow?.webContents.send('connection-status', {
+        state: 'stalled',
+        fileName,
+        secondsLeft: Math.ceil((STALL_TIMEOUT_MS - idle) / 1000)
+      })
+    }
+  }, 1000)
+
+  return {
+    // Llamar cada vez que se mueven datos
+    ping: () => {
+      lastActivity = Date.now()
+      if (warned) {
+        warned = false
+        mainWindow?.webContents.send('connection-status', { state: 'restored', fileName })
+      }
+    },
+    stop: () => clearInterval(timer)
+  }
 }
 
 // ── Helpers de colisión ───────────────────────────────────────────────────────
@@ -342,8 +384,30 @@ function initHTTPServer(): void {
       res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Disposition': `attachment; filename="${name}"`, 'Content-Length': buffer.length })
       const CHUNK = 64 * 1024
       let sent = 0
+      let settled = false // true cuando el envío terminó, falló o se canceló
+
+      const watchdog = startStallWatchdog(name, () => {
+        if (settled) return
+        settled = true
+        pendingFile = null // el envío queda cancelado: el celular ya no lo ve como pendiente
+        console.log(`[HTTP] Envío cancelado por falta de conexión: ${name}`)
+        res.destroy()
+      })
+
+      // Si el celular corta la conexión antes de terminar, se limpia y se avisa (antes seguía "enviando" al vacío)
+      res.on('close', () => {
+        if (settled) return
+        settled = true
+        watchdog.stop()
+        pendingFile = null
+        mainWindow?.webContents.send('transfer-error', 'recoverable:La conexión se cerró antes de terminar (ECONNRESET)')
+      })
+
       const sendChunk = (offset: number) => {
+        if (settled) return
         if (offset >= buffer.length) {
+          settled = true
+          watchdog.stop()
           pendingFile = null
           mainWindow?.webContents.send('transfer-progress', { percentage: 100, speed: '0', eta: 0, fileName: name })
           mainWindow?.webContents.send('transfer-complete', '')
@@ -354,7 +418,11 @@ function initHTTPServer(): void {
         const slice = buffer.subarray(offset, offset + CHUNK)
         sent += slice.length
         mainWindow?.webContents.send('transfer-progress', { percentage: Math.min(99, Math.round((sent / buffer.length) * 100)), speed: '—', eta: 0, fileName: name })
-        res.write(slice, () => sendChunk(offset + CHUNK))
+        res.write(slice, (err) => {
+          if (err) return // la conexión se cerró: lo maneja el evento 'close'
+          watchdog.ping()
+          sendChunk(offset + CHUNK)
+        })
       }
       sendChunk(0)
     }
@@ -378,7 +446,7 @@ function initHTTPServer(): void {
 
           const fileInfo =
             data.files && Object.keys(data.files).length > 0 ? data.files[Object.keys(data.files)[0]] : data
-          const meta = { name: fileInfo.name || 'archivo.bin', size: fileInfo.size || 0 }
+          const meta = { name: basename(fileInfo.name || 'archivo.bin'), size: fileInfo.size || 0 }
           const senderAlias = data.senderAlias || 'Un dispositivo'
 
           // Preguntamos al usuario antes de responder: el celular queda esperando la respuesta
@@ -386,84 +454,114 @@ function initHTTPServer(): void {
 
           res.writeHead(200, { 'Content-Type': 'application/json' })
           if (!accepted) {
-            incomingFileAccepted = false
+            incomingTargetPath = null
             console.log(`[HTTP] Archivo rechazado por el usuario: ${meta.name}`)
             res.end(JSON.stringify({ status: 'REJECTED' }))
             return
           }
 
+          // Si ya existe en Descargas, se pregunta ACÁ (antes de que el celular empiece a subir),
+          // así la subida no queda frenada esperando el cartel y el detector no la toma por un corte.
+          const resolvedPath = await resolveCollision(join(app.getPath('downloads'), meta.name), meta.name)
+          if (!resolvedPath) {
+            incomingTargetPath = null
+            mainWindow?.webContents.send('transfer-error', 'omitido')
+            res.end(JSON.stringify({ status: 'SKIPPED' }))
+            return
+          }
+
           currentFileMeta = meta
-          incomingFileAccepted = true
+          incomingTargetPath = resolvedPath
           console.log(`[HTTP] Meta aceptada: ${meta.name} (${meta.size} bytes)`)
           res.end(JSON.stringify({ status: 'ACCEPTED' }))
         })
       } else {
         // Solo se recibe el archivo si el usuario lo aceptó en el paso anterior
-        if (!incomingFileAccepted) {
+        if (!incomingTargetPath) {
           req.resume()
           res.writeHead(403, { 'Content-Type': 'application/json' })
           res.end(JSON.stringify({ error: 'Archivo no aceptado' }))
           return
         }
-        incomingFileAccepted = false
+        const resolvedPath = incomingTargetPath
+        incomingTargetPath = null
+        const fileName = basename(resolvedPath)
 
-        const downloadFolder = app.getPath('downloads')
-        const initialPath = join(downloadFolder, currentFileMeta.name || 'archivo_recibido.bin')
+        console.log(`[HTTP] Recibiendo: ${fileName}`)
+        let receivedBytes = 0
+        let chunks: Buffer[] = []
+        // true cuando la recepción ya terminó, falló o se canceló (evita avisar dos veces)
+        let settled = false
 
-        resolveCollision(initialPath, currentFileMeta.name).then((resolvedPath) => {
-          if (!resolvedPath) {
-            req.resume()
-            res.writeHead(200, { 'Content-Type': 'application/json' })
-            res.end(JSON.stringify({ status: 'SKIPPED' }))
-            mainWindow?.webContents.send('transfer-error', 'omitido')
-            return
+        // El archivo NO se crea en disco hasta tener todos los datos: si la conexión se corta
+        // o se cancela, no queda ningún archivo dañado (ni uno vacío).
+        const watchdog = startStallWatchdog(fileName, () => {
+          if (settled) return
+          settled = true
+          chunks = []
+          console.log(`[HTTP] Recepción cancelada por falta de conexión: ${fileName}`)
+          req.destroy()
+        })
+
+        const fail = (message: string): void => {
+          if (settled) return
+          settled = true
+          watchdog.stop()
+          chunks = []
+          if (!res.headersSent && !res.destroyed) { res.writeHead(500); res.end() }
+          const isRecoverable = message.includes('ECONNRESET') || message.includes('ETIMEDOUT') || message.includes('aborted')
+          mainWindow?.webContents.send('transfer-error', isRecoverable ? `recoverable:${message}` : `fatal:${message}`)
+        }
+
+        req.on('data', (chunk) => {
+          if (settled) return
+          watchdog.ping()
+          receivedBytes += chunk.length
+          chunks.push(chunk)
+          const percentage = Math.min(100, Math.round((receivedBytes / (currentFileMeta.size || 1024 * 1024)) * 100))
+          mainWindow?.webContents.send('transfer-progress', { percentage, speed: '—', eta: 0, fileName })
+        })
+
+        req.on('end', () => {
+          if (settled) return
+          settled = true
+          watchdog.stop()
+
+          const fullBuffer = Buffer.concat(chunks)
+          chunks = []
+          let content = fullBuffer
+          const sepIdx = fullBuffer.indexOf(Buffer.from('\r\n\r\n'))
+          if (sepIdx !== -1 && contentType.includes('multipart')) {
+            const start = sepIdx + 4
+            const boundaryStr = contentType.split('boundary=')[1]
+            let endIdx = fullBuffer.length
+            if (boundaryStr) {
+              const lastIdx = fullBuffer.lastIndexOf(Buffer.from('--' + boundaryStr))
+              if (lastIdx > start) endIdx = lastIdx - 2
+            }
+            content = fullBuffer.subarray(start, endIdx)
           }
 
-          console.log(`[HTTP] Escribiendo en: ${basename(resolvedPath)}`)
           const writeStream = fs.createWriteStream(resolvedPath)
-          let receivedBytes = 0
-          const chunks: Buffer[] = []
-
-          req.on('data', (chunk) => {
-            receivedBytes += chunk.length
-            chunks.push(chunk)
-            const percentage = Math.min(100, Math.round((receivedBytes / (currentFileMeta.size || 1024 * 1024)) * 100))
-            mainWindow?.webContents.send('transfer-progress', { percentage, speed: '—', eta: 0, fileName: basename(resolvedPath) })
-          })
-
-          req.on('end', () => {
-            const fullBuffer = Buffer.concat(chunks)
-            const sep = Buffer.from('\r\n\r\n')
-            const sepIdx = fullBuffer.indexOf(sep)
-            if (sepIdx !== -1 && contentType.includes('multipart')) {
-              const start = sepIdx + sep.length
-              const boundaryStr = contentType.split('boundary=')[1]
-              let end = fullBuffer.length
-              if (boundaryStr) {
-                const lastIdx = fullBuffer.lastIndexOf(Buffer.from('--' + boundaryStr))
-                if (lastIdx > start) end = lastIdx - 2
-              }
-              writeStream.write(fullBuffer.subarray(start, end))
-            } else {
-              writeStream.write(fullBuffer)
-            }
-            writeStream.end()
-          })
-
           writeStream.on('finish', () => {
             mainWindow?.webContents.send('transfer-complete', resolvedPath)
-            new Notification({ title: 'LocalSend - Recibido', body: `"${basename(resolvedPath)}" guardado en Descargas.` }).show()
-            res.writeHead(200, { 'Content-Type': 'application/json' })
-            res.end(JSON.stringify({ status: 'SUCCESS' }))
+            new Notification({ title: 'LocalSend - Recibido', body: `"${fileName}" guardado en Descargas.` }).show()
+            if (!res.destroyed) {
+              res.writeHead(200, { 'Content-Type': 'application/json' })
+              res.end(JSON.stringify({ status: 'SUCCESS' }))
+            }
           })
-
-          req.on('error', (err) => {
-            writeStream.end()
-            res.writeHead(500); res.end()
-            const isRecoverable = err.message.includes('ECONNRESET') || err.message.includes('ETIMEDOUT')
-            mainWindow?.webContents.send('transfer-error', isRecoverable ? `recoverable:${err.message}` : `fatal:${err.message}`)
+          writeStream.on('error', (err) => {
+            fs.rm(resolvedPath, { force: true }, () => {}) // no dejar un archivo a medias (ej: disco lleno)
+            mainWindow?.webContents.send('transfer-error', `fatal:${err.message}`)
+            if (!res.destroyed) { res.writeHead(500); res.end() }
           })
+          writeStream.end(content)
         })
+
+        req.on('error', (err) => fail(err.message))
+        // Si el celular corta la conexión antes de terminar, 'close' llega sin 'end'
+        req.on('close', () => fail('La conexión se cerró antes de terminar (aborted)'))
       }
     } else {
       res.writeHead(404); res.end()

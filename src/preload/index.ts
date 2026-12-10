@@ -22,6 +22,11 @@ const api = {
   },
   onTransferError: (callback: (errorMsg: string) => void) => {
     ipcRenderer.on('transfer-error', (_event, errorMsg) => callback(errorMsg))
+  },
+  onConnectionStatus: (
+    callback: (status: { state: 'stalled' | 'restored' | 'cancelled'; fileName: string; secondsLeft?: number }) => void
+  ) => {
+    ipcRenderer.on('connection-status', (_event, status) => callback(status))
   }
 }
 

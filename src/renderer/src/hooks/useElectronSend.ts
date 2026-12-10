@@ -13,6 +13,12 @@ export interface ProgressData {
   eta: number
 }
 
+interface ConnectionStatus {
+  state: 'stalled' | 'restored' | 'cancelled'
+  fileName: string
+  secondsLeft?: number
+}
+
 interface NetworkError {
   message: string
   recoverable: boolean
@@ -56,11 +62,35 @@ export function useElectronSend() {
       setNetworkError(null)
     })
 
+    // Cortes de conexión durante una transferencia: aviso con cuenta regresiva,
+    // desaparece solo si la conexión vuelve y se cancela si no vuelve a tiempo
+    electronAPI.onConnectionStatus((status: ConnectionStatus) => {
+      if (status.state === 'stalled') {
+        setNetworkError({
+          message: `Se perdió la conexión durante "${status.fileName}". Si no vuelve en ${status.secondsLeft} s, se cancela la transferencia.`,
+          recoverable: true
+        })
+      } else if (status.state === 'restored') {
+        setNetworkError(null)
+      } else if (status.state === 'cancelled') {
+        setProgress(null)
+        setNetworkError({
+          message: `La conexión no volvió a tiempo. Se canceló "${status.fileName}" y no quedó ningún archivo incompleto.`,
+          recoverable: false
+        })
+      }
+    })
+
     electronAPI.onTransferError((errorMsg: string) => {
       setProgress(null)
       if (errorMsg === 'omitido') return
 
-      if (errorMsg.startsWith('recoverable:')) {
+      if (errorMsg === 'rechazado') {
+        setNetworkError({
+          message: 'El dispositivo de destino rechazó el archivo entrante.',
+          recoverable: true
+        })
+      } else if (errorMsg.startsWith('recoverable:')) {
         setNetworkError({
           message: 'Se perdió la conexión. Podés reintentar el envío desde el celular.',
           recoverable: true

@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { Alert } from 'react-native'
 import NetInfo from '@react-native-community/netinfo'
 import * as DocumentPicker from 'expo-document-picker'
@@ -31,6 +31,13 @@ function getScanBlocks(ip: string): string[] {
 const SCAN_BATCH_SIZE = 60
 const PING_TIMEOUT_MS = 800
 
+// Detector de cortes: si durante una transferencia no se mueven datos por STALL_WARNING_MS se
+// muestra el aviso con cuenta regresiva; si vuelven, el aviso desaparece y la transferencia sigue;
+// si pasan STALL_CANCEL_AFTER_MS más sin datos, se cancela.
+const STALL_WARNING_MS = 4_000
+const STALL_CANCEL_AFTER_MS = 60_000
+const STALL_TIMEOUT_MS = STALL_WARNING_MS + STALL_CANCEL_AFTER_MS
+
 // ─────────────────────────────────────────────────────────────────────────────
 
 export function useLocalSend() {
@@ -51,17 +58,41 @@ export function useLocalSend() {
 
   const [alias, setAlias] = useState('Mi Celular')
 
+  // Vigilancia de cortes durante una transferencia
+  const [watching, setWatching] = useState(false)
+  const [connectionIssue, setConnectionIssue] = useState<{ secondsLeft: number } | null>(null)
+  const lastActivityRef = useRef(Date.now())
+  const cancelTransferRef = useRef<(() => void) | null>(null)
+  const markActivity = () => { lastActivityRef.current = Date.now() }
+
+  useEffect(() => {
+    if (!watching) {
+      setConnectionIssue(null)
+      return
+    }
+    const timer = setInterval(() => {
+      const idle = Date.now() - lastActivityRef.current
+      if (idle >= STALL_TIMEOUT_MS) {
+        clearInterval(timer)
+        setConnectionIssue(null)
+        cancelTransferRef.current?.()
+      } else if (idle >= STALL_WARNING_MS) {
+        setConnectionIssue({ secondsLeft: Math.ceil((STALL_TIMEOUT_MS - idle) / 1000) })
+      } else {
+        setConnectionIssue(null)
+      }
+    }, 1000)
+    return () => clearInterval(timer)
+  }, [watching])
+
   // 1. Validar red
   useEffect(() => {
     const unsubscribe = NetInfo.addEventListener((state) => {
       const connected = state.isConnected && state.type === 'wifi'
       if (isWifi === true && !connected) {
+        // Si había una transferencia en curso NO se corta acá: se muestra el aviso con cuenta
+        // regresiva y se reanuda si el Wi-Fi vuelve (o se cancela a los 60 s, ver el detector).
         setWifiLost(true)
-        if (sending) {
-          setSending(false)
-          Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error)
-          Alert.alert('⚠️ Wi-Fi perdido', 'Se interrumpió la conexión. El archivo sigue seleccionado.')
-        }
       }
       if (connected && wifiLost) setWifiLost(false)
       setIsWifi(connected)
@@ -72,7 +103,7 @@ export function useLocalSend() {
       }
     })
     return () => unsubscribe()
-  }, [isWifi, wifiLost, sending])
+  }, [isWifi, wifiLost])
 
   // 2. Polling
   useEffect(() => {
@@ -210,21 +241,40 @@ export function useLocalSend() {
       const xhr = new XMLHttpRequest()
       xhr.open('POST', `http://${targetIp}:53319/meta`)
       xhr.upload.addEventListener('progress', (e) => {
+        markActivity()
         if (e.lengthComputable) setSendProgress(Math.round((e.loaded / e.total) * 100))
       })
       xhr.onload = () => {
+        setWatching(false)
         setSending(false)
+        if (xhr.status < 200 || xhr.status >= 300) {
+          Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error)
+          Alert.alert('❌ Error', 'La PC no pudo guardar el archivo.')
+          return
+        }
         setSelectedFile(null)
         Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success)
         Alert.alert('✅ Enviado', '¡Archivo enviado con éxito!')
       }
       xhr.onerror = () => {
+        setWatching(false)
         setSending(false)
         Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error)
         Alert.alert('❌ Error', 'Error en la transferencia de red.')
       }
+      // xhr.abort() solo lo llama el detector al cumplirse el minuto sin conexión
+      xhr.onabort = () => {
+        setWatching(false)
+        setSending(false)
+        setSendProgress(0)
+        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error)
+        Alert.alert('⏱️ Envío cancelado', 'La conexión no volvió en 1 minuto. El archivo no se guardó en la PC y sigue seleccionado para reintentar.')
+      }
+      cancelTransferRef.current = () => xhr.abort()
       const formData = new FormData()
       formData.append('file', { uri: selectedFile.uri, name: selectedFile.name, type: selectedFile.mimeType || 'application/octet-stream' } as any)
+      markActivity()
+      setWatching(true)
       xhr.send(formData)
     } catch (error) {
       setSending(false)
@@ -238,9 +288,23 @@ export function useLocalSend() {
     setReceiving(true)
     setReceiveProgress(0)
     try {
-      const res = await fetch(`http://${incomingFile.ip}:53319/send`)
-      if (!res.ok) throw new Error('Error en la descarga')
-      const blob = await res.blob()
+      const blob = await new Promise<Blob>((resolve, reject) => {
+        const xhr = new XMLHttpRequest()
+        xhr.open('GET', `http://${incomingFile.ip}:53319/send`)
+        xhr.responseType = 'blob'
+        xhr.onprogress = (e) => {
+          markActivity()
+          if (e.lengthComputable) setReceiveProgress(Math.round((e.loaded / e.total) * 50))
+        }
+        xhr.onload = () => (xhr.status === 200 ? resolve(xhr.response as Blob) : reject(new Error('Error en la descarga')))
+        xhr.onerror = () => reject(new Error('Error en la descarga'))
+        // Lo llama el detector al cumplirse el minuto sin conexión
+        cancelTransferRef.current = () => { xhr.abort(); reject(new Error('timeout')) }
+        markActivity()
+        setWatching(true)
+        xhr.send()
+      })
+      setWatching(false)
       setReceiveProgress(50)
       const base64 = await new Promise<string>((resolve, reject) => {
         const reader = new FileReader()
@@ -267,15 +331,23 @@ export function useLocalSend() {
       }
       setIncomingFile(null)
     } catch (err) {
+      setWatching(false)
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error)
-      Alert.alert('❌ Error', 'Fallo al procesar descarga.')
+      if ((err as Error)?.message === 'timeout') {
+        // El archivo solo se guarda cuando la descarga termina completa: no queda nada a medias
+        setIncomingFile(null)
+        setReceiveProgress(0)
+        Alert.alert('⏱️ Descarga cancelada', 'La conexión no volvió en 1 minuto. No se guardó ningún archivo.')
+      } else {
+        Alert.alert('❌ Error', 'Fallo al procesar descarga.')
+      }
     } finally {
       setReceiving(false)
     }
   }
 
   return {
-    isWifi, wifiLost, loading, devices, alias, setAlias,
+    isWifi, wifiLost, connectionIssue, loading, devices, alias, setAlias,
     selectedFile, setSelectedFile, sending, sendProgress,
     incomingFile, setIncomingFile, receiving, receiveProgress,
     scanNetwork, connectToIp, localIp, subnet,

@@ -10,7 +10,7 @@ import { RadarDeDispositivos } from '../contenidos/RadarDeDispositivos'
 export function ControladorDeTransferencia() {
   const isDark = useColorScheme() === 'dark'
   const {
-    isWifi, wifiLost, loading, devices, alias, setAlias,
+    isWifi, wifiLost, connectionIssue, loading, devices, alias, setAlias,
     selectedFile, sending, sendProgress, incomingFile, setIncomingFile,
     receiving, receiveProgress, scanNetwork, connectToIp, localIp, subnet,
     pickDocument, pickFromGallery, sendFileToDevice, downloadFile
@@ -88,6 +88,11 @@ export function ControladorDeTransferencia() {
         <Text style={{ color: '#888', textAlign: 'center', marginTop: 8, paddingHorizontal: 20 }}>
           {wifiLost ? 'Conexión interrumpida. El archivo sigue listo en la cola para cuando reconectes.' : 'Asegurate de estar en la misma subred local.'}
         </Text>
+        {connectionIssue && (
+          <Text style={{ color: '#FF9800', textAlign: 'center', marginTop: 12, paddingHorizontal: 20, fontWeight: '600' }}>
+            Si la conexión no vuelve en {connectionIssue.secondsLeft} s, se cancela la transferencia.
+          </Text>
+        )}
       </View>
     )
   }
@@ -106,6 +111,19 @@ export function ControladorDeTransferencia() {
           <Text style={[styles.aliasButtonText, { color: isDark ? '#a0a0b0' : '#555' }]}>✏️ {alias}</Text>
         </TouchableOpacity>
       </View>
+
+      {/* Aviso de corte de conexión durante una transferencia (desaparece solo si vuelve) */}
+      {connectionIssue && (
+        <View style={[styles.stallBanner, { backgroundColor: isDark ? '#2e2414' : '#fff3e0' }]}>
+          <Text style={styles.incomingIcon}>⚠️</Text>
+          <View style={{ flex: 1 }}>
+            <Text style={[styles.incomingTitle, { color: '#FF9800' }]}>Conexión interrumpida</Text>
+            <Text style={{ color: isDark ? '#ffcc80' : '#e65100', fontSize: 13 }}>
+              Esperando que vuelva la conexión… la transferencia se cancela en {connectionIssue.secondsLeft} s.
+            </Text>
+          </View>
+        </View>
+      )}
 
       {/* Modal Alias */}
       <Modal visible={showAliasModal} transparent animationType="fade">
@@ -273,6 +291,7 @@ const styles = StyleSheet.create({
   progressBarFill: { height: '100%', backgroundColor: '#4CAF50' },
   incomingBanner: { flexDirection: 'row', alignItems: 'center', padding: 14, borderRadius: 12, marginBottom: 12, borderWidth: 1, borderColor: '#4CAF50' },
   incomingIcon: { fontSize: 24, marginRight: 12 },
+  stallBanner: { flexDirection: 'row', alignItems: 'center', padding: 14, borderRadius: 12, marginBottom: 12, borderWidth: 1, borderColor: '#FF9800' },
   incomingTitle: { fontSize: 12, fontWeight: '600', marginBottom: 2 },
   incomingName: { fontSize: 14, fontWeight: 'bold' },
   incomingAction: { color: '#4CAF50', fontWeight: 'bold', fontSize: 12, marginLeft: 8 },
